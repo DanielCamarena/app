@@ -20,8 +20,10 @@ This app explains, with technical rigor and executive clarity:
 ## Project Structure
 
 - `app.py`: Main Streamlit application.
-- `utils.py`: Synthetic data generation, compute proxy functions, and plotting helpers.
+- `utils.py`: Exact heat-equation solution, compute and memory estimates, and plotting helpers.
+- `tests/test_utils.py`: Checks for the temperature field and the compute estimates.
 - `requirements.txt`: Minimal dependencies.
+- `requirements-dev.txt`: Extra dependency to run the tests (`pytest`).
 - `.gitignore`: Python/Streamlit-oriented ignore rules.
 
 ## Local Setup
@@ -63,6 +65,13 @@ streamlit run app.py
 
 The app will open in your browser (typically `http://localhost:8501`).
 
+### 5. Run the tests (optional)
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q
+```
+
 ## Upload to GitHub
 
 If this is your first commit:
@@ -101,8 +110,12 @@ Notes:
 
 ## Academic and Technical Notes
 
-- The app uses conceptual compute proxies for clarity, not hardware-calibrated benchmark results.
-- The heatmap is synthetic and intended for communication and intuition building.
+- No model is trained. Compute figures are order-of-magnitude estimates from standard counting rules
+  (6P FLOPs per point for training, quadratic attention for Transformers, extra automatic-differentiation
+  passes for the PINN residual, 16 bytes per parameter for weights, gradients and Adam, plus activations).
+  They are not hardware-calibrated benchmarks.
+- The heatmap is the exact solution of the 2D heat equation on the unit square with zero temperature on
+  every edge; each Fourier mode decays with its own rate.
 - The leakage section highlights practical mistakes in spatiotemporal ML validation.
 
 ## License
