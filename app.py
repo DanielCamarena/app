@@ -4,10 +4,15 @@ import matplotlib.pyplot as plt
 import streamlit as st
 
 from utils import (
+    ATTENTION_HEADS,
+    MODE_AMPLITUDES,
+    N_LAYERS,
+    PINN_RESIDUAL_FACTOR,
     create_heatmap_figure,
     estimate_compute_metrics,
     generate_plate_temperature,
     leakage_split_figure,
+    mode_decay_rate,
     scaling_sweep,
 )
 
@@ -109,13 +114,33 @@ if section == "Physical System":
             - $T(x, y, t)$ is temperature.
             - $\\alpha$ is thermal diffusivity.
             - Boundary and initial conditions define the unique solution.
+
+            The heatmap is the **exact solution** on the unit square with $T = 0$ on all four edges
+            and an initial condition made of two Fourier modes:
             """
+        )
+        st.latex(
+            r"T(x,y,t)=e^{-2\pi^2\alpha t}\sin(\pi x)\sin(\pi y)"
+            r"+0.35\,e^{-5\pi^2\alpha t}\sin(2\pi x)\sin(\pi y)"
+        )
+        st.markdown(
+            "Each mode decays at its own rate $\\alpha\\pi^2(m^2+n^2)$, so the finer mode fades "
+            "2.5 times faster and the field relaxes toward the single smooth hump."
         )
 
     with right:
-        _, _, temperature = generate_plate_temperature(nx=70, ny=70, time_value=0.18, alpha=0.11)
-        fig = create_heatmap_figure(temperature, cmap="inferno")
+        alpha = 0.11
+        time_value = st.slider("Time t", min_value=0.0, max_value=0.6, value=0.18, step=0.02)
+        _, _, temperature = generate_plate_temperature(nx=70, ny=70, time_value=time_value, alpha=alpha)
+        _, _, initial_field = generate_plate_temperature(nx=70, ny=70, time_value=0.0, alpha=alpha)
+        fig = create_heatmap_figure(temperature, cmap="inferno", vmin=0.0, vmax=float(initial_field.max()))
         st.pyplot(fig)
+
+        m1, m2 = st.columns(2)
+        for col, ((m, n), amplitude) in zip((m1, m2), MODE_AMPLITUDES.items()):
+            weight = amplitude * np.exp(-mode_decay_rate(m, n, alpha) * time_value)
+            col.metric(f"Mode ({m},{n}) weight", f"{weight:.3f}", f"started at {amplitude:.2f}", delta_color="off")
+        st.caption(f"Thermal diffusivity alpha = {alpha}. Color scale is fixed to the field at t = 0.")
 
 
 if section == "Modeling Approaches":
@@ -259,7 +284,10 @@ if section == "Compute Reality":
 
 if section == "Scaling Intuition":
     st.header("Scaling Intuition")
-    st.markdown("Use the controls to see conceptual compute growth, not exact benchmark values.")
+    st.markdown(
+        "No model is trained here. The numbers below are **order-of-magnitude estimates** built from "
+        "standard counting rules, meant to show how cost grows, not to replace a benchmark."
+    )
 
     ctrl1, ctrl2, ctrl3 = st.columns(3)
     with ctrl1:
@@ -272,6 +300,10 @@ if section == "Scaling Intuition":
         collocation_points = st.slider(
             "PINN collocation points", min_value=500, max_value=30000, value=5000, step=500
         )
+        epochs = st.slider("Training epochs", min_value=10, max_value=5000, value=100, step=10)
+        throughput_tflops = st.slider(
+            "Assumed sustained GPU throughput (TFLOP/s)", min_value=1.0, max_value=100.0, value=10.0, step=1.0
+        )
 
     metrics_df = estimate_compute_metrics(
         sensors=sensors,
@@ -279,19 +311,48 @@ if section == "Scaling Intuition":
         time_steps=time_steps,
         model_size_m=model_size_m,
         collocation_points=collocation_points,
+        epochs=epochs,
+        throughput_tflops=throughput_tflops,
     )
 
     st.dataframe(
         metrics_df.style.format(
             {
-                "Relative Ops (x1e11)": "{:.2f}",
-                "Memory Proxy (GB)": "{:.3f}",
-                "Time Proxy (hours)": "{:.2f}",
+                "Est. FLOPs per epoch (x1e12)": "{:.3g}",
+                "Weights + grads + Adam (GB)": "{:.3f}",
+                "Activations (GB)": "{:.3f}",
+                "Est. memory (GB)": "{:.3f}",
+                "Est. GPU-hours": "{:.3g}",
             }
         ),
         use_container_width=True,
         hide_index=True,
     )
+    st.caption(
+        f"GPU-hours assume {epochs} epochs at {throughput_tflops:.0f} TFLOP/s sustained. "
+        "PINNs usually need many more optimization steps than data-driven models to converge, "
+        "so compare them with a larger epoch count."
+    )
+
+    with st.expander("Assumptions behind these estimates"):
+        st.markdown(
+            f"""
+            - **Points per snapshot:** data-driven models see $L = S + G$ points (or tokens) per time step,
+              with $S$ sensors and $G$ = resolution² grid values.
+            - **Dense layers:** about $2P$ FLOPs per point forward and $6P$ with backpropagation,
+              for $P$ parameters.
+            - **Transformer:** adds attention, about $12\\,L^2 d$ FLOPs per layer and snapshot in training
+              ({N_LAYERS} layers, width $d$ from $P \\approx 12 \\cdot \\text{{layers}} \\cdot d^2$).
+              This term grows with the **square** of the number of grid points.
+            - **PINN:** trained full-batch on sensor data, boundary and initial points, plus collocation points.
+              Each collocation point needs $T_t$, $T_{{xx}}$ and $T_{{yy}}$ by automatic differentiation,
+              counted as about {PINN_RESIDUAL_FACTOR}× the cost of a data point.
+            - **Memory:** 16 bytes per parameter for weights, gradients and Adam states (mixed precision),
+              plus activations stored for backprop. Transformer activations follow Korthikanti et al. (2022)
+              with {ATTENTION_HEADS} heads and no recomputation or FlashAttention, so the $L^2$ attention matrix
+              dominates at high resolution.
+            """
+        )
 
     sweep_target = st.selectbox(
         "Choose variable for scaling chart",
@@ -306,13 +367,17 @@ if section == "Scaling Intuition":
         collocation_points=collocation_points,
     )
 
+    log_scale = st.checkbox("Logarithmic vertical axis", value=True)
+
     fig_scale, ax_scale = plt.subplots(figsize=(8, 4.2))
     ax_scale.plot(sweep_df["value"], sweep_df["Neural Network"], label="Neural Network", linewidth=2)
     ax_scale.plot(sweep_df["value"], sweep_df["Transformer"], label="Transformer", linewidth=2)
     ax_scale.plot(sweep_df["value"], sweep_df["PINN"], label="PINN", linewidth=2)
-    ax_scale.set_title("Conceptual compute growth vs selected variable")
+    if log_scale:
+        ax_scale.set_yscale("log")
+    ax_scale.set_title("Estimated training FLOPs per epoch vs selected variable")
     ax_scale.set_xlabel(sweep_target)
-    ax_scale.set_ylabel("Relative Ops (x1e11)")
+    ax_scale.set_ylabel("Est. FLOPs per epoch (x1e12)")
     ax_scale.grid(alpha=0.3)
     ax_scale.legend()
     fig_scale.tight_layout()
@@ -413,4 +478,7 @@ if section == "Final Recommendation":
     )
 
     st.markdown("---")
-    st.caption("This app uses synthetic data and conceptual compute proxies for educational decision support.")
+    st.caption(
+        "This app uses an exact analytic heat-equation solution and order-of-magnitude compute estimates "
+        "for educational decision support. No model is trained."
+    )
